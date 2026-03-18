@@ -175,11 +175,12 @@ async def wait_for_response_complete(
         locate_elapsed_ms += 500
 
     remaining_timeout = max(timeout - locate_elapsed_ms, 1000)
+    primary_timeout = min(remaining_timeout, 120_000)
     target = await _wait_for_target_turn_completion(
         page=page,
         target_article_index=target_article_index,
         expected_msg_count=expected_msg_count,
-        timeout_ms=remaining_timeout,
+        timeout_ms=primary_timeout,
     )
     if target is not None:
         log.info(f"Response complete - {target.completion_kind} detected")
@@ -203,9 +204,29 @@ async def wait_for_response_complete(
     except Exception as exc:
         log.debug(f"Stop button strategy failed: {exc}")
 
+    copy_probe_timeout = min(max(timeout // 6, 15_000), 90_000)
+    log.info("Trying copy-button probe fallback...")
+    try:
+        if await _wait_via_copy_button_probe(page, copy_probe_timeout, target_article_index):
+            target_article_index = target_article_index or await _find_assistant_turn_article_index(
+                page, expected_msg_count
+            )
+            target_article_index = target_article_index or await _find_latest_assistant_turn_article_index(page)
+            target = await _build_response_target(
+                page,
+                target_article_index,
+                expected_msg_count,
+                "copy_button_probe",
+            )
+            if target is not None:
+                return target
+    except Exception as exc:
+        log.debug(f"Copy-button probe strategy failed: {exc}")
+
     log.info("Falling back to text-stability detection...")
     try:
-        if await _wait_via_text_stability(page, timeout, target_article_index):
+        text_stability_timeout = min(timeout, 60_000)
+        if await _wait_via_text_stability(page, text_stability_timeout, target_article_index):
             target_article_index = target_article_index or await _find_assistant_turn_article_index(
                 page, expected_msg_count
             )
@@ -308,6 +329,91 @@ async def _wait_via_stop_button(page: Page, timeout_ms: int) -> bool:
             await idle_mouse_movement(page)
 
     log.warning(f"Timed out after {elapsed}s waiting for stop button")
+    return False
+
+
+async def _has_copy_button_available(
+    page: Page,
+    article_index: int | None = None,
+) -> bool:
+    """Check whether the target or latest assistant turn already exposes a copy button."""
+    return bool(
+        await page.evaluate(
+            """
+            (articleIndex) => {
+                const hasCopyButton = (root) => {
+                    if (!root) return false;
+                    return !!root.querySelector(
+                        'button[data-testid="copy-turn-action-button"], button[aria-label="Copy"]'
+                    );
+                };
+
+                const articles = Array.from(document.querySelectorAll('article'));
+                if (articleIndex !== null && articleIndex !== undefined) {
+                    const target = articles[articleIndex] || null;
+                    if (hasCopyButton(target)) {
+                        return true;
+                    }
+                }
+
+                let assistantEl = null;
+                for (const selector of [
+                    "div[data-message-author-role='assistant']",
+                    "[data-message-author-role='assistant']",
+                    "div.agent-turn",
+                ]) {
+                    const nodes = Array.from(document.querySelectorAll(selector));
+                    if (nodes.length) {
+                        assistantEl = nodes[nodes.length - 1];
+                        break;
+                    }
+                }
+
+                if (!assistantEl) {
+                    return false;
+                }
+
+                let container = assistantEl;
+                for (let i = 0; i < 10; i += 1) {
+                    if (!container?.parentElement) break;
+                    container = container.parentElement;
+                    if (
+                        container.tagName === "ARTICLE" ||
+                        container.getAttribute("data-testid")?.includes("conversation-turn")
+                    ) {
+                        break;
+                    }
+                }
+
+                return hasCopyButton(container);
+            }
+            """,
+            article_index,
+        )
+    )
+
+
+async def _wait_via_copy_button_probe(
+    page: Page,
+    timeout_ms: int,
+    article_index: int | None = None,
+) -> bool:
+    """Poll for a copy button before falling back to slow text-stability waits."""
+    elapsed = 0.0
+    poll_interval = 1.0
+
+    while elapsed * 1000 < timeout_ms:
+        try:
+            if await _has_copy_button_available(page, article_index):
+                log.info("Copy button appeared on the latest assistant turn")
+                return True
+        except Exception as exc:
+            log.debug(f"Copy button probe error: {exc}")
+
+        await asyncio.sleep(poll_interval)
+        elapsed += poll_interval
+
+    log.debug(f"Copy button probe timed out after {int(elapsed)}s")
     return False
 
 

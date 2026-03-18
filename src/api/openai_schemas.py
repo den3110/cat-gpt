@@ -162,3 +162,29 @@ class ImagesResponse(BaseModel):
     """OpenAI-compatible image generation response."""
     created: int = Field(default_factory=lambda: int(time.time()))
     data: List[ImageData]
+
+
+class ImageCleanupRequest(BaseModel):
+    """Request body for deleting generated files from the gateway image cache."""
+    path: Optional[str] = None
+    paths: List[str] = Field(default_factory=list)
+    older_than_minutes: int = Field(default=0, ge=0)
+    limit: int = Field(default=100, ge=1, le=1000)
+    dry_run: bool = False
+
+
+class ImageCleanupItem(BaseModel):
+    """Result for a single cleanup candidate."""
+    path: str
+    status: str
+    reason: Optional[str] = None
+
+
+class ImageCleanupResponse(BaseModel):
+    """Summary for a gateway image cleanup run."""
+    root: str
+    scanned: int = 0
+    deleted: int = 0
+    skipped: int = 0
+    failed: int = 0
+    items: List[ImageCleanupItem] = Field(default_factory=list)

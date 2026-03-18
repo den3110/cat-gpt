@@ -45,8 +45,10 @@ services:
       - CHATGPT_URL=https://chatgpt.com
 
       # Timeouts
-      - RESPONSE_TIMEOUT=120000
+      - RESPONSE_TIMEOUT=420000
       - SELECTOR_TIMEOUT=10000
+      - ARTIFACTS_DIR=downloads/artifacts
+      - ARTIFACT_TTL_HOURS=24
 
       # Human simulation
       - TYPING_SPEED_MIN=50

@@ -21,6 +21,7 @@ class Config:
     BROWSER_DATA_DIR: Path = _PROJECT_ROOT / os.getenv("BROWSER_DATA_DIR", "browser_data")
     LOG_DIR: Path = _PROJECT_ROOT / os.getenv("LOG_DIR", "logs")
     IMAGES_DIR: Path = _PROJECT_ROOT / os.getenv("IMAGES_DIR", "downloads/images")
+    ARTIFACTS_DIR: Path = _PROJECT_ROOT / os.getenv("ARTIFACTS_DIR", "downloads/artifacts")
 
     # Browser
     HEADLESS: bool = os.getenv("HEADLESS", "false").lower() == "true"
@@ -28,7 +29,7 @@ class Config:
     CHATGPT_URL: str = os.getenv("CHATGPT_URL", "https://chatgpt.com")
 
     # Timeouts (ms)
-    RESPONSE_TIMEOUT: int = int(os.getenv("RESPONSE_TIMEOUT", "120000"))
+    RESPONSE_TIMEOUT: int = int(os.getenv("RESPONSE_TIMEOUT", "420000"))
     SELECTOR_TIMEOUT: int = int(os.getenv("SELECTOR_TIMEOUT", "10000"))
 
     # Human simulation (ms)
@@ -46,6 +47,7 @@ class Config:
     API_PORT: int = int(os.getenv("API_PORT", "8000"))
     RATE_LIMIT_SECONDS: int = int(os.getenv("RATE_LIMIT_SECONDS", "5"))
     API_TOKEN: str = os.getenv("API_TOKEN", "")  # Bearer token for API auth (empty = no auth)
+    ARTIFACT_TTL_HOURS: int = int(os.getenv("ARTIFACT_TTL_HOURS", "24"))
 
     # VNC
     VNC_PASSWORD: str = os.getenv("VNC_PASSWORD", "catgpt")
@@ -60,3 +62,4 @@ class Config:
         cls.BROWSER_DATA_DIR.mkdir(parents=True, exist_ok=True)
         cls.LOG_DIR.mkdir(parents=True, exist_ok=True)
         cls.IMAGES_DIR.mkdir(parents=True, exist_ok=True)
+        cls.ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)

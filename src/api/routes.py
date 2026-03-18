@@ -39,7 +39,7 @@ _client: ChatGPTClient | None = None
 _browser: BrowserManager | None = None
 
 
-def set_client(client: ChatGPTClient, browser: BrowserManager) -> None:
+def set_client(client: ChatGPTClient | None, browser: BrowserManager | None) -> None:
     """Called by server.py to inject the ChatGPT client instance."""
     global _client, _browser
     _client = client
@@ -47,10 +47,22 @@ def set_client(client: ChatGPTClient, browser: BrowserManager) -> None:
 
 
 def _get_client():
-    if _client is None:
+    if _client is None or _browser is None:
         raise HTTPException(status_code=503, detail="ChatGPT client not initialized")
     return _client
 
+
+async def _require_ready_client() -> ChatGPTClient:
+    client = _get_client()
+    if not await _browser.is_logged_in():
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "ChatGPT session not logged in. Open http://localhost:6080/vnc.html "
+                "and sign in, then retry."
+            ),
+        )
+    return client
 
 def _build_response(result) -> ChatResponse:
     """Convert internal ChatResponse to API ChatResponse with image data."""
@@ -78,7 +90,7 @@ def _build_response(result) -> ChatResponse:
 @router.post("/chat", response_model=ChatResponse)
 async def chat(req: ChatRequest) -> ChatResponse:
     """Send a message in the current conversation."""
-    client = _get_client()
+    client = await _require_ready_client()
     log.info(f"POST /chat — {len(req.message)} chars")
 
     async with _lock:
@@ -93,7 +105,7 @@ async def chat(req: ChatRequest) -> ChatResponse:
 @router.post("/thread/{thread_id}/chat", response_model=ChatResponse)
 async def chat_in_thread(thread_id: str, req: ChatRequest) -> ChatResponse:
     """Send a message in a specific thread. Navigates to it first."""
-    client = _get_client()
+    client = await _require_ready_client()
     log.info(f"POST /thread/{thread_id}/chat — {len(req.message)} chars")
 
     async with _lock:
@@ -113,7 +125,7 @@ async def chat_in_thread(thread_id: str, req: ChatRequest) -> ChatResponse:
 @router.post("/thread/new", response_model=ChatResponse)
 async def new_thread(req: ChatRequest) -> ChatResponse:
     """Start a new conversation and send the first message."""
-    client = _get_client()
+    client = await _require_ready_client()
     log.info(f"POST /thread/new — {len(req.message)} chars")
 
     async with _lock:
@@ -132,7 +144,7 @@ async def new_thread(req: ChatRequest) -> ChatResponse:
 @router.get("/threads", response_model=ThreadListResponse)
 async def list_threads() -> ThreadListResponse:
     """List recent conversation threads from the sidebar."""
-    client = _get_client()
+    client = await _require_ready_client()
     log.info("GET /threads")
 
     async with _lock:
@@ -155,7 +167,7 @@ async def list_threads() -> ThreadListResponse:
 async def status() -> StatusResponse:
     """Health check — returns login status and current thread."""
     try:
-        client = _get_client()
+        client = await _require_ready_client()
         logged_in = await _browser.is_logged_in()
         tid = client._extract_thread_id()
         return StatusResponse(status="ok", logged_in=logged_in, current_thread=tid)

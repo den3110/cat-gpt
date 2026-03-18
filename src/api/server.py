@@ -21,7 +21,6 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from src.browser.manager import BrowserManager
-from src.browser.auto_login import ensure_logged_in
 from src.chatgpt.client import ChatGPTClient
 from src.config import Config
 from src.api.routes import router, set_client
@@ -67,17 +66,16 @@ async def lifespan(app: FastAPI):
 
     await asyncio.sleep(3)
 
-    if not await _browser.is_logged_in():
-        log.info("Not logged in — starting auto-login flow...")
-        logged_in = await ensure_logged_in(_browser)
-        if not logged_in:
-            log.error("Login failed after auto-login attempt")
-            raise RuntimeError("Could not log in to ChatGPT")
-
     _client = ChatGPTClient(page)
     set_client(_client, _browser)
-    set_openai_client(_client)
-    log.info("API server ready — browser launched, logged in")
+    set_openai_client(_client, _browser)
+    if await _browser.is_logged_in():
+        log.info("API server ready - browser launched, logged in")
+    else:
+        log.warning(
+            "API server ready, but ChatGPT is not logged in yet. "
+            "Open http://localhost:6080/vnc.html and sign in manually."
+        )
 
     yield  # Server is running
 

@@ -16,10 +16,18 @@ import json
 import re
 import time
 import uuid
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
+from fastapi.responses import FileResponse
 
+from src.api.artifact_schemas import ArtifactManifestResponse
+from src.api.artifacts import (
+    get_completion_manifest_response,
+    persist_completion_artifacts,
+    resolve_completion_artifact,
+)
 from src.api.openai_schemas import (
     ChatCompletionRequest,
     ChatCompletionResponse,
@@ -28,6 +36,9 @@ from src.api.openai_schemas import (
     ChoiceMessage,
     FunctionCallInfo,
     ImageData,
+    ImageCleanupItem,
+    ImageCleanupRequest,
+    ImageCleanupResponse,
     ImageGenerationRequest,
     ImagesResponse,
     ModelListResponse,
@@ -37,6 +48,7 @@ from src.api.openai_schemas import (
     UsageInfo,
 )
 from src.chatgpt.client import ChatGPTClient
+from src.config import Config
 from src.log import setup_logging
 
 log = setup_logging("openai_routes")
@@ -45,23 +57,109 @@ openai_router = APIRouter()
 
 # Global reference - set by server.py at startup
 _client: ChatGPTClient | None = None
-
-# Serialize all requests - single browser page, not thread-safe
-_lock = asyncio.Lock()
+_browser = None
+# Serialize all requests - single browser page, not thread-safe.
+# The API server may recreate its event loop on restarts/reloads, so do not
+# keep one asyncio.Lock bound to a stale loop at import time.
+_lock: asyncio.Lock | None = None
 
 MODEL_ID = "catgpt-browser"
 
 
-def set_openai_client(client: ChatGPTClient) -> None:
-    """Called by server.py to inject the ChatGPT client."""
-    global _client
+def set_openai_client(client: ChatGPTClient | None, browser=None) -> None:
+    """Called by server.py to inject the ChatGPT client and browser state."""
+    global _client, _browser
     _client = client
-
+    _browser = browser
 
 def _get_client() -> ChatGPTClient:
     if _client is None:
         raise HTTPException(status_code=503, detail="ChatGPT client not initialized")
     return _client
+
+
+async def _require_ready_client() -> ChatGPTClient:
+    client = _get_client()
+    if _browser is not None and not await _browser.is_logged_in():
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "ChatGPT session not logged in. Open http://localhost:6080/vnc.html "
+                "and sign in, then retry."
+            ),
+        )
+    return client
+
+def _get_request_lock() -> asyncio.Lock:
+    global _lock
+    current_loop = asyncio.get_running_loop()
+    if _lock is None:
+        _lock = asyncio.Lock()
+        return _lock
+
+    lock_loop = getattr(_lock, "_loop", None)
+    if lock_loop is not None and lock_loop is not current_loop:
+        _lock = asyncio.Lock()
+
+    return _lock
+
+
+def _resolve_managed_image_path(raw_path: str) -> Path:
+    """Resolve a cleanup target and ensure it stays inside Config.IMAGES_DIR."""
+    text = str(raw_path or "").strip()
+    if not text:
+        raise ValueError("path is empty")
+
+    root = Config.IMAGES_DIR.resolve()
+    candidate = Path(text)
+    if not candidate.is_absolute():
+        candidate = root / candidate
+
+    resolved = candidate.resolve(strict=False)
+    try:
+        resolved.relative_to(root)
+    except ValueError as exc:
+        raise ValueError("path must stay inside IMAGES_DIR") from exc
+
+    return resolved
+
+
+def _match_cleanup_candidates(request: ImageCleanupRequest) -> list[Path]:
+    """Collect cleanup candidates from explicit paths or IMAGES_DIR scanning."""
+    explicit_paths = []
+    if request.path:
+        explicit_paths.append(request.path)
+    explicit_paths.extend(request.paths or [])
+
+    if explicit_paths:
+        seen = set()
+        result = []
+        for item in explicit_paths:
+            resolved = _resolve_managed_image_path(item)
+            key = str(resolved).lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            result.append(resolved)
+        return result
+
+    root = Config.IMAGES_DIR.resolve()
+    older_than_seconds = max(0, int(request.older_than_minutes or 0)) * 60
+    now = time.time()
+    result = []
+
+    for entry in root.iterdir():
+        if len(result) >= request.limit:
+            break
+        if not entry.is_file():
+            continue
+        if older_than_seconds > 0:
+            age_seconds = max(0, int(now - entry.stat().st_mtime))
+            if age_seconds < older_than_seconds:
+                continue
+        result.append(entry.resolve())
+
+    return result
 
 
 # Helpers
@@ -255,7 +353,10 @@ def _build_prompt(messages: list[ChatMessage]) -> str:
         role = msg.role.capitalize()
         if msg.role == "tool":
             # Tool result - include the tool_call_id for context
-            # Tool result - include the tool_call_id for context
+            text = _extract_content_text(msg.content)
+            if text:
+                suffix = f" (tool_call_id={msg.tool_call_id})" if msg.tool_call_id else ""
+                parts.append(f"Tool{suffix}: {text}")
         elif msg.role == "assistant" and msg.tool_calls:
             # Assistant requested tool calls - show what was called
             calls_desc = []
@@ -397,6 +498,37 @@ async def list_models() -> ModelListResponse:
     )
 
 
+@openai_router.get(
+    "/artifacts/completions/{completion_id}",
+    response_model=ArtifactManifestResponse,
+)
+async def get_completion_artifacts(completion_id: str) -> ArtifactManifestResponse:
+    """List persisted artifacts for a completion."""
+    try:
+        return get_completion_manifest_response(completion_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@openai_router.get("/artifacts/completions/{completion_id}/{artifact_key}")
+async def download_completion_artifact(completion_id: str, artifact_key: str):
+    """Download a persisted artifact for a completion."""
+    try:
+        artifact = resolve_completion_artifact(completion_id, artifact_key)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    return FileResponse(
+        path=artifact["storage_path"],
+        media_type=artifact["mime_type"],
+        filename=artifact["filename"],
+    )
+
+
 @openai_router.post("/v1/images/generations", response_model=ImagesResponse)
 async def create_image(
     request: ImageGenerationRequest,
@@ -413,9 +545,9 @@ async def create_image(
     if not request.prompt:
         raise HTTPException(status_code=400, detail="prompt cannot be empty")
 
-    client = _get_client()
+    client = await _require_ready_client()
 
-    async with _lock:
+    async with _get_request_lock():
         start_time = time.time()
 
         prompt_parts = [f"Generate an image: {request.prompt}"]
@@ -489,6 +621,13 @@ async def create_image(
                                 revised_prompt=revised_prompt,
                             )
                         )
+                        try:
+                            Path(img_info.local_path).unlink(missing_ok=True)
+                        except Exception as cleanup_exc:
+                            log.warning(
+                                f"Failed to delete generated image after b64 response: "
+                                f"{img_info.local_path} ({cleanup_exc})"
+                            )
                     except Exception as e:
                         log.error(f"Failed to read image file {img_info.local_path}: {e}")
                 else:
@@ -515,6 +654,73 @@ async def create_image(
         return ImagesResponse(data=image_data_list)
 
 
+@openai_router.post("/v1/images/cleanup", response_model=ImageCleanupResponse)
+async def cleanup_images(
+    request: ImageCleanupRequest,
+) -> ImageCleanupResponse:
+    """
+    Delete generated files from Config.IMAGES_DIR.
+
+    Supports either explicit `path` / `paths`, or batch cleanup with
+    `older_than_minutes`.
+    """
+    root = Config.IMAGES_DIR.resolve()
+
+    try:
+        candidates = _match_cleanup_candidates(request)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    response = ImageCleanupResponse(root=str(root))
+
+    for file_path in candidates[: request.limit]:
+        response.scanned += 1
+
+        if not file_path.exists():
+            response.skipped += 1
+            response.items.append(
+                ImageCleanupItem(
+                    path=str(file_path),
+                    status="skipped",
+                    reason="not_found",
+                )
+            )
+            continue
+
+        if not file_path.is_file():
+            response.skipped += 1
+            response.items.append(
+                ImageCleanupItem(
+                    path=str(file_path),
+                    status="skipped",
+                    reason="not_a_file",
+                )
+            )
+            continue
+
+        try:
+            if not request.dry_run:
+                file_path.unlink()
+            response.deleted += 1
+            response.items.append(
+                ImageCleanupItem(
+                    path=str(file_path),
+                    status="would_delete" if request.dry_run else "deleted",
+                )
+            )
+        except Exception as exc:
+            response.failed += 1
+            response.items.append(
+                ImageCleanupItem(
+                    path=str(file_path),
+                    status="failed",
+                    reason=str(exc),
+                )
+            )
+
+    return response
+
+
 @openai_router.post("/v1/chat/completions", response_model=ChatCompletionResponse)
 async def create_chat_completion(
     request: ChatCompletionRequest,
@@ -536,9 +742,9 @@ async def create_chat_completion(
     if not request.messages:
         raise HTTPException(status_code=400, detail="messages array cannot be empty")
 
-    client = _get_client()
+    client = await _require_ready_client()
 
-    async with _lock:
+    async with _get_request_lock():
         start_time = time.time()
         # Build the prompt
         messages = list(request.messages)
@@ -587,6 +793,7 @@ async def create_chat_completion(
             raise HTTPException(status_code=500, detail=f"ChatGPT error: {str(e)}")
 
         response_text = result.message
+        completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
         elapsed_ms = int((time.time() - start_time) * 1000)
         # Detect echo (extraction grabbed sent prompt instead of reply)
         if response_text and "[System instruction:" in response_text and request.tools:
@@ -608,6 +815,7 @@ async def create_chat_completion(
                             response_text = tail
             except Exception as e:
                 log.warning(f"Retry extraction failed: {e}")
+        artifact_text = response_text or ""
         # Check for tool calls
         tool_calls = None
         finish_reason = "stop"
@@ -622,7 +830,18 @@ async def create_chat_completion(
         prompt_tokens = _estimate_tokens(prompt)
         completion_tokens = _estimate_tokens(response_text or "")
 
+        try:
+            persist_completion_artifacts(
+                completion_id=completion_id,
+                model=request.model,
+                response_text=artifact_text,
+                images=result.images,
+            )
+        except Exception as artifact_exc:
+            log.warning(f"Failed to persist completion artifacts for {completion_id}: {artifact_exc}")
+
         response = ChatCompletionResponse(
+            id=completion_id,
             model=request.model,
             choices=[
                 Choice(
